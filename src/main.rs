@@ -1,4 +1,5 @@
 mod core;
+mod cluster_scheduler;
 mod delta_memory;
 mod global_scheduler;
 mod master_delta_core;
@@ -35,11 +36,11 @@ struct SimulationResult {
 
 fn run_traditional(seed: u64, steps: usize) -> SimulationResult {
     let mut rng = StdRng::seed_from_u64(seed);
-    let mut scheduler = scheduler::Scheduler::new(8);
+    let mut scheduler = scheduler::Scheduler::new(4096);
     let mut task_id = 0u64;
     let mut total_queue = 0usize;
     for step in 0..steps {
-        let arrivals = rng.gen_range(0..12);
+        let arrivals = rng.gen_range(0..6144);
         for _ in 0..arrivals {
             let op = match rng.gen_range(0..4) {
                 0 => OpType::Add,
@@ -76,13 +77,14 @@ fn run_traditional(seed: u64, steps: usize) -> SimulationResult {
 
 fn run_delta(seed: u64, steps: usize, chunk_size: usize, cache_limit: usize, prefetch_depth: usize) -> SimulationResult {
     let mut rng = StdRng::seed_from_u64(seed);
-    let mut global = global_scheduler::GlobalScheduler::with_params(4, 2, chunk_size, cache_limit, prefetch_depth);
+    // Third hierarchy: 64 clusters x 8 regions x 8 cores = 4096 cores
+    let mut global = global_scheduler::GlobalScheduler::with_three_levels(64, 8, 8, chunk_size, cache_limit, prefetch_depth);
     let mut master = master_delta_core::MasterDeltaCore::new(1000);
     let mut master_reg = master_register::MasterRegister::new(1024);
     let mut task_id = 0u64;
     let mut total_queue = 0usize;
     for step in 0..steps {
-        let arrivals = rng.gen_range(0..12);
+        let arrivals = rng.gen_range(0..6144);
         let mut op_sample = 0;
         for _ in 0..arrivals {
             let op = match rng.gen_range(0..4) {
@@ -103,15 +105,17 @@ fn run_delta(seed: u64, steps: usize, chunk_size: usize, cache_limit: usize, pre
         // adaptive actions with predictive scheduling
         for rec in master.get_recommendations() {
             if rec.contains("Increase preallocation") {
-                for region in &mut global.regions {
-                    region.set_boost(20);
-                    // predictive prefetch: use master register broadcast to warm caches
-                    let deltas = master_reg.broadcast_deltas(8);
-                    for region_core in &mut region.cores {
-                        for (addr, delta) in &deltas {
-                            // simulate prefetch by inserting into local cache
-                            let current = *region_core.local_cache.get(addr).unwrap_or(&0);
-                            region_core.local_cache.insert(*addr, current + delta);
+                for cluster in &mut global.clusters {
+                    for region in &mut cluster.regions {
+                        region.set_boost(20);
+                        // predictive prefetch: use master register broadcast to warm caches
+                        let deltas = master_reg.broadcast_deltas(8);
+                        for region_core in &mut region.cores {
+                            for (addr, delta) in &deltas {
+                                // simulate prefetch by inserting into local cache
+                                let current = *region_core.local_cache.get(addr).unwrap_or(&0);
+                                region_core.local_cache.insert(*addr, current + delta);
+                            }
                         }
                     }
                 }
@@ -125,8 +129,8 @@ fn run_delta(seed: u64, steps: usize, chunk_size: usize, cache_limit: usize, pre
     }
     let (util, completed, _) = global.total_metrics();
     let avg_queue = total_queue as f64 / steps as f64;
-    let total_hits: u64 = global.regions.iter().flat_map(|r| r.cores.iter()).map(|c| c.cache_hits).sum();
-    let total_misses: u64 = global.regions.iter().flat_map(|r| r.cores.iter()).map(|c| c.cache_misses).sum();
+    let total_hits: u64 = global.clusters.iter().flat_map(|c| c.regions.iter()).flat_map(|r| r.cores.iter()).map(|c| c.cache_hits).sum();
+    let total_misses: u64 = global.clusters.iter().flat_map(|c| c.regions.iter()).flat_map(|r| r.cores.iter()).map(|c| c.cache_misses).sum();
     let hit_rate = if total_hits + total_misses > 0 {
         total_hits as f64 / (total_hits + total_misses) as f64 * 100.0
     } else { 0.0 };
@@ -141,15 +145,19 @@ fn run_delta(seed: u64, steps: usize, chunk_size: usize, cache_limit: usize, pre
 }
 
 fn rebalance_regions(global: &mut global_scheduler::GlobalScheduler) {
-    if global.regions.len() < 2 { return; }
-    let max_idx = global.regions.iter().enumerate().max_by_key(|(_, r)| r.queue_depth()).map(|(i, _)| i).unwrap_or(0);
-    let min_idx = global.regions.iter().enumerate().min_by_key(|(_, r)| r.queue_depth()).map(|(i, _)| i).unwrap_or(0);
-    if max_idx == min_idx { return; }
-    let depth_max = global.regions[max_idx].queue_depth();
-    let depth_min = global.regions[min_idx].queue_depth();
-    if depth_max > depth_min + 1 {
-        if let Some(task) = global.regions[max_idx].queue.inner.pop_front() {
-            global.regions[min_idx].queue.push(task);
+    // Rebalance within each cluster
+    for cluster in &mut global.clusters {
+        let regions = &mut cluster.regions;
+        if regions.len() < 2 { continue; }
+        let max_idx = regions.iter().enumerate().max_by_key(|(_, r)| r.queue_depth()).map(|(i, _)| i).unwrap_or(0);
+        let min_idx = regions.iter().enumerate().min_by_key(|(_, r)| r.queue_depth()).map(|(i, _)| i).unwrap_or(0);
+        if max_idx == min_idx { continue; }
+        let depth_max = regions[max_idx].queue_depth();
+        let depth_min = regions[min_idx].queue_depth();
+        if depth_max > depth_min + 1 {
+            if let Some(task) = regions[max_idx].queue.inner.pop_front() {
+                regions[min_idx].queue.push(task);
+            }
         }
     }
 }
@@ -161,11 +169,11 @@ fn main() {
     let seed = 42u64;
     let steps = 2000;
 
-    // Best known performance configuration for 1.8% improvement
-    let best_chunk = 64usize;
+    // Fixed params for 4k core benchmark - best from prior auto-tune
+    let best_chunk = 32usize;
     let best_cache = 256usize;
-    let best_prefetch = 2usize;
-    println!("Using best known params: chunk={}, cache_limit={}, prefetch_depth={}", best_chunk, best_cache, best_prefetch);
+    let best_prefetch = 1usize;
+    println!("4k core benchmark - using params: chunk={}, cache_limit={}, prefetch_depth={}", best_chunk, best_cache, best_prefetch);
 
     let start = Instant::now();
     let traditional = run_traditional(seed, steps);
