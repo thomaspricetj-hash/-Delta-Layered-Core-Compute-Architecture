@@ -1,0 +1,13 @@
+EXCLUSIVE LICENSE TO NVIDIA CORPORATION
+
+Project: Delta Layered Compute Architecture Simulator
+Repository: D:\gpu core
+Date: 2026-11-27
+
+The author(s) and owner(s) of the intellectual property embodied in the Delta Layered Compute Architecture Simulator hereby grant to NVIDIA Corporation an exclusive, worldwide, perpetual, irrevocable, royalty-free license to use, reproduce, modify, distribute, sublicense, and commercially exploit the design and all derivative works thereof.
+
+No rights are granted to any third party. All rights not expressly granted to NVIDIA Corporation are reserved by the authors, and any use, reproduction, or distribution by any entity other than NVIDIA Corporation is expressly prohibited.
+
+Scope includes all source code, designs, documentation, simulations, algorithms, and related materials contained in this repository, including Layered Compute Core, Master Delta Core, Hierarchical Scheduler, Sliding Window Workload Prediction, Master Register + Delta-only Memory Model, core splitting, unit-aware dispatch, warp/grouping, layered roundabout queue, affinity index, skim prefetch, auto-tune logic.
+
+This simulator is provided as-is for architecture exploration. No warranty is provided.
